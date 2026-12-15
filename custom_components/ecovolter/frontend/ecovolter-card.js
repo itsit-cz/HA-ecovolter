@@ -12,7 +12,7 @@
  * - Optimistic values expire: if the charger does not confirm a change within
  *   a few seconds, the card shows the real state again instead of lying forever.
  */
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const DOMAIN = "ecovolter";
 const MIN_A = 6;
 const MAX_A = 16;
@@ -82,6 +82,9 @@ const T = {
     car: "Auto", noSoc: "Chybí stav baterie auta – nastavte senzor a kapacitu baterie v Možnostech integrace (krok Auto)",
     chargeAgain: "Nabít znovu", doneHint: "Po odpojení a připojení auta se nabíjení samo nespustí.",
     awaitPrices: "část plánu po {t} je odhad – upřesní se po zveřejnění cen na další den (kolem 14:00)",
+    setLimit: "Zadejte max. cenu – oranžově se zvýrazní úseky, kdy se bude nabíjet.",
+    belowTotal: "Pod limitem", nextBelow: "nejbližší", noneBelow: "Do {t} není žádná cena pod limitem.",
+    pricesUntil: "ceny do",
   },
   en: {
     connected: "Vehicle connected", disconnected: "Vehicle disconnected",
@@ -106,6 +109,9 @@ const T = {
     car: "Car", noSoc: "Car battery level missing – set the sensor and battery capacity in the integration options (Car step)",
     chargeAgain: "Charge again", doneHint: "Re-plugging the car will not start charging on its own.",
     awaitPrices: "part of the plan after {t} is an estimate – refined when tomorrow's prices are published (around 14:00)",
+    setLimit: "Enter a max price – slots when it will charge are highlighted in orange.",
+    belowTotal: "Below limit", nextBelow: "next", noneBelow: "No price below the limit until {t}.",
+    pricesUntil: "prices until",
   },
 };
 
@@ -211,6 +217,9 @@ button:disabled,input:disabled{opacity:.4;cursor:default}
 .tl-axis{display:flex;justify-content:space-between;font-size:11px;opacity:.65;margin-top:7px}
 .tl-info{font-size:12px;opacity:.8;min-height:16px;margin-top:4px;text-align:center}
 .limit-line{position:absolute;left:0;right:0;border-top:1px dashed var(--error-color,#db4437);pointer-events:none}
+.timeline .bar.low{background:var(--ecovolter-below-limit-color,#ff9800);opacity:1}
+.day-line{position:absolute;top:0;bottom:0;border-left:1px dashed var(--divider-color,#999);pointer-events:none}
+.day-line span{position:absolute;top:-2px;left:3px;font-size:10px;opacity:.65;white-space:nowrap}
 @media(max-width:600px){
   ha-card{padding:14px}.title{font-size:19px}
   .grid,.phase-grid,.switches{gap:6px}
@@ -472,7 +481,14 @@ class EcoVolterCard extends HTMLElement {
     const root = this.shadowRoot;
     if (!root.getElementById("timeline")) return;
     root.querySelectorAll("[data-mode]").forEach((b) =>
-      b.addEventListener("click", () => this._setSelect("charging_mode", b.dataset.mode)));
+      b.addEventListener("click", () => {
+        this._setSelect("charging_mode", b.dataset.mode);
+        // "Below limit" without a limit does nothing – go straight to the price field
+        const mp = this._s("max_price");
+        if (b.dataset.mode === "price_limit" && mp && !(Number(this._effective("max_price", Number(mp.state))) > 0)) {
+          root.getElementById("maxPrice")?.focus();
+        }
+      }));
     root.querySelectorAll("[data-tt]").forEach((b) =>
       b.addEventListener("click", () => this._setSelect("target_type", b.dataset.tt)));
     const bindNum = (id, key) => {
@@ -576,7 +592,24 @@ class EcoVolterCard extends HTMLElement {
     if (mode === "manual") txt = t.manualInfo;
     else if (mode === "low_tariff") txt = t.lowTariffInfo + (this._s("scheduled_now")?.state === "on" ? ` · ${t.chargingNow}` : "");
     else if (!slots.length) { txt = t.noPrices; warn = true; }
-    else if (mode === "price_limit") txt = t.limitInfo + (this._s("scheduled_now")?.state === "on" ? ` · ${t.chargingNow}` : "");
+    else if (mode === "price_limit") {
+      const lim = this._limit();
+      if (!(lim > 0)) { txt = t.setLimit; warn = true; }
+      else {
+        txt = t.limitInfo + (this._s("scheduled_now")?.state === "on" ? ` · ${t.chargingNow}` : "");
+        const pub = this._futureSlots(slots).filter((x) => !x.est);
+        const below = pub.filter((x) => x.price <= lim);
+        const until = pub.length ? new Date(pub.at(-1).end) : null;
+        const untilTxt = until ? `${this._dayWord(new Date(until - 1))} ${hhmm(until) === "00:00" ? "24:00" : hhmm(until)}` : "";
+        if (!below.length) txt += `\n${t.noneBelow.replace("{t}", untilTxt)}`;
+        else {
+          const mins = below.reduce((a, x) => a + (x.end - Math.max(x.start, Date.now())) / 6e4, 0);
+          const nxt = below[0];
+          const nxtTxt = nxt.start <= Date.now() ? t.now.toLowerCase() : `${this._dayWord(new Date(nxt.start))} ${hhmm(new Date(nxt.start))}`;
+          txt += `\n${t.belowTotal} ${fmtDur(mins)} · ${t.nextBelow} ${nxtTxt} · ${t.pricesUntil} ${untilTxt}`;
+        }
+      }
+    }
     else if (plan.reason === "no_soc") { txt = `⚠ ${t.noSoc}`; warn = true; }
     else if (plan.reason === "target_reached" || plan.finished) txt = `✅ ${t.reached} · ${t.charged} ${fmtDur(plan.delivered_minutes)}` + (plan.delivered_kwh ? ` / ${plan.delivered_kwh} kWh` : "") + `\n${t.doneHint}`;
     else {
@@ -602,7 +635,8 @@ class EcoVolterCard extends HTMLElement {
     root.getElementById("chargeAgain").hidden = !(mode === "cheapest" && plan.finished && this._s("charge_again"));
 
     // Rebuild the bars only when the plan actually changes (minutes matter for "past").
-    const sig = JSON.stringify([slots, mode, plan.max_price, Math.floor(Date.now() / 60000)]);
+    const limit = mode === "price_limit" ? this._limit() : 0;
+    const sig = JSON.stringify([slots, mode, plan.max_price, limit, Math.floor(Date.now() / 60000)]);
     if (sig === this._tlSig) return;
     this._tlSig = sig;
     const tl = root.getElementById("timeline"), axis = root.getElementById("tlAxis");
@@ -611,23 +645,52 @@ class EcoVolterCard extends HTMLElement {
     if (!showTl) return;
     const now = Date.now();
     const deadlineMs = plan.deadline ? Date.parse(plan.deadline) : Infinity;
-    const shown = slots.filter(([st], i) => {
-      const end = i + 1 < slots.length ? Date.parse(slots[i + 1][0]) : Date.parse(st) + 3600e3;
-      return end > now && (mode !== "cheapest" || Date.parse(st) < Math.max(deadlineMs, now + 12 * 3600e3));
-    });
-    const prices = shown.map((x) => x[1]);
-    const max = Math.max(...prices, plan.max_price || 0, 0.01);
+    // "Below limit" = overview of all published prices (no estimates), up to the end of tomorrow.
+    const shown = this._futureSlots(slots).filter((x) =>
+      mode === "price_limit" ? !x.est
+        : mode !== "cheapest" || x.start < Math.max(deadlineMs, now + 12 * 3600e3));
+    const prices = shown.map((x) => x.price);
+    const max = Math.max(...prices, limit || 0, 0.01);
     const min = Math.min(0, ...prices);
     const h = (p) => Math.max(3, ((p - min) / (max - min)) * 100);
-    tl.innerHTML = shown.map(([st, price, sel, vt, est]) => {
-      const d = new Date(st);
+    const dayKey = (ms) => new Date(ms).toDateString();
+    tl.innerHTML = shown.map(({ start, price, sel, vt, est }) => {
+      const d = new Date(start);
       const selOn = sel && mode === "cheapest";
-      const info = `${hhmm(d)} · ${est ? "~" : ""}${Number(price).toFixed(2)} ${t.currency}/kWh${vt ? " · " + t.vt : ""}${est ? " (" + t.est + ")" : ""}`;
-      return `<div class="bar${selOn ? " sel" : ""}${vt ? " vt" : ""}${est ? " est" : ""}" style="height:${h(price)}%" data-info="${esc(info)}"></div>`;
-    }).join("") + (mode === "price_limit" && plan.max_price ? `<div class="limit-line" style="bottom:${h(plan.max_price)}%"></div>` : "");
-    const first = shown[0] ? new Date(shown[0][0]) : null, last = shown.at(-1) ? new Date(shown.at(-1)[0]) : null;
-    const mid = shown[Math.floor(shown.length / 2)] ? new Date(shown[Math.floor(shown.length / 2)][0]) : null;
-    axis.innerHTML = [first, mid, last].map((d) => `<span>${d ? hhmm(d) : ""}</span>`).join("");
+      const low = limit > 0 && price <= limit;
+      const info = `${this._dayWord(d)} ${hhmm(d)} · ${est ? "~" : ""}${Number(price).toFixed(2)} ${t.currency}/kWh${vt ? " · " + t.vt : ""}${est ? " (" + t.est + ")" : ""}${low ? " · " + t.belowTotal.toLowerCase() : ""}`;
+      return `<div class="bar${selOn ? " sel" : ""}${low ? " low" : ""}${vt ? " vt" : ""}${est ? " est" : ""}" style="height:${h(price)}%" data-info="${esc(info)}"></div>`;
+    }).join("")
+      + (limit > 0 ? `<div class="limit-line" style="bottom:${h(limit)}%"></div>` : "")
+      // dashed separator at each midnight
+      + shown.map((x, i) => (i > 0 && dayKey(x.start) !== dayKey(shown[i - 1].start)
+        ? `<div class="day-line" style="left:${(i / shown.length) * 100}%"><span>${esc(this._dayWord(new Date(x.start)))}</span></div>` : "")).join("");
+    const lbl = (x) => {
+      if (!x) return "";
+      const d = new Date(x.start);
+      return dayKey(x.start) === dayKey(now) ? hhmm(d) : `${this._dayWord(d)} ${hhmm(d)}`;
+    };
+    const mid = shown[Math.floor(shown.length / 2)];
+    axis.innerHTML = [shown[0], mid, shown.at(-1)].map((x) => `<span>${esc(lbl(x))}</span>`).join("");
+  }
+
+  // Price limit as shown in the card (optimistic value right after typing it).
+  _limit() {
+    const s = this._s("max_price");
+    const v = isBad(s) ? Number(this._s("charging_plan")?.attributes?.max_price || 0) : Number(this._effective("max_price", Number(s.state)));
+    return Number.isFinite(v) ? v : 0;
+  }
+
+  // Slots that have not ended yet, as objects with start/end in ms.
+  _futureSlots(slots) {
+    const now = Date.now();
+    return slots.map(([st, price, sel, vt, est], i) => {
+      const start = Date.parse(st);
+      const next = i + 1 < slots.length ? Date.parse(slots[i + 1][0]) : NaN;
+      const prevStep = i > 0 ? start - Date.parse(slots[i - 1][0]) : 3600e3;
+      const end = Number.isFinite(next) && next - start <= 3600e3 ? next : start + Math.min(prevStep, 3600e3);
+      return { start, end, price: Number(price), sel, vt, est };
+    }).filter((x) => x.end > now);
   }
 
   _dayWord(d) {
