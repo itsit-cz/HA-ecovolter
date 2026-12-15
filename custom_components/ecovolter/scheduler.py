@@ -433,6 +433,11 @@ def extend_with_estimate(
     return out
 
 
+def _end_of_tomorrow(now: datetime) -> datetime:
+    """Local midnight at the end of tomorrow (the furthest day spot prices are published for)."""
+    return dt_util.start_of_local_day(now + timedelta(days=2))
+
+
 def next_deadline(now: datetime, ready_by: dtime) -> datetime:
     candidate = now.replace(
         hour=ready_by.hour, minute=ready_by.minute, second=0, microsecond=0
@@ -930,7 +935,7 @@ class EcoVolterScheduler:
         f = self.vat
         self.slots = build_slots(
             self.hass, self.options, self.tariff, now,
-            max(deadline, now + timedelta(hours=24)),
+            max(deadline, now + timedelta(hours=24), _end_of_tomorrow(now)),
             self.resolve_price_entity() if self.price_type == PRICE_SPOT else None,
         )
         prices_until = self.slots[-1].end if self.slots else None
@@ -1096,7 +1101,8 @@ class EcoVolterScheduler:
 
     def plan_attributes(self) -> dict[str, Any]:
         now = dt_util.now()
-        horizon = [s for s in self.plan.slots if s.start < now + timedelta(hours=36)]
+        # whole published horizon (prices run until the end of tomorrow after ~14:00)
+        horizon = [s for s in self.plan.slots if s.start < max(now + timedelta(hours=36), _end_of_tomorrow(now))]
         return {
             "mode": self.mode,
             "reason": self.reason,

@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.1.0 — 2026-12-15
+
+**Card – Below limit mode**
+- The timeline switches to an overview of all published prices (after ~14:00 until the end of tomorrow); estimated prices are not shown in this mode.
+- Slots at or below the limit are highlighted in orange (colour can be changed with the CSS variable `--ecovolter-below-limit-color`); the highlight updates immediately after entering the price.
+- Summary under the buttons: total time below the limit, the next slot below the limit and how far prices are known. Without a limit the card asks for one and focuses the price field.
+- Midnight separator and day labels (today/tomorrow) on the timeline axis.
+
+**Scheduler**
+- Price slots are now sent until the end of tomorrow (also for fixed tariffs).
+
 ## v1.0.0 — 2026-10-24
 
 First public release for testing. Summary of the 0.3 and 0.4 development versions:
